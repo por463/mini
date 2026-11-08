@@ -1,0 +1,13 @@
+{
+  "spider": "./jar/so.jar",
+  "wallpaper": "",
+  "logo": "",
+  "sites": [
+		{
+            "key":"央视频",
+            "name":"央视直播",
+			"type": 3,
+			"api": "./py/央视频.py"
+    }
+  ]
+}
