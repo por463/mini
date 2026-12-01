@@ -22,7 +22,7 @@ ext 可选：
   epg_ids         覆盖 tvg-id 映射，如 {"CCTV-1 综合": "CCTV1"}
   logo_mode       direct(默认) 台标走 CDN 直连；proxy 则全部走本地代理
   direct          true = 全部请求走 urllib，不借容器的 self.fetch()，排错时用
-  wait            打开频道时等待首帧就绪的秒数，默认 12
+  wait            打开频道时等待首帧就绪的秒数，默认 15（JCE 限流时可能要排队）
   cast_wait       打开投屏线路时等待握手的秒数，默认 20（比源1慢，要给足时间）
   holdback        播放列表尾部保留几片不播，默认 1（防刚抓到的切片没落地）
   ts_cache_mb     切片缓存上限(MB)，默认 0=关闭
@@ -38,13 +38,31 @@ ext 可选：
 多模式兼容说明：
 - 出网：普通请求统一走 _http()，GET 优先借容器 self.fetch()，失败或 POST 回落 urllib，
   SSL 校验失败自动降级重试一次；投屏请求走自带客户端（保签名头 + cookie）
-- 源1（默认）：JCE 25312 / bkliveinfo 双通道互备，bk 取不到回落 JCE，
-  JCE 撞到死链 CDN(liverecord.video.cloud.cctv.com) 自动切 bk
-- 源2（投屏）：模拟电视接收端做设备注册 + 云设备注册 + 双设备热备池，
-  换高码流；启动不建会话，进「央视高码」分类或点开投屏线路时才触发
+- 源1（默认）：优先走投屏(高码)线路，它落到 liveali-tpgq.cctv.cn，实测能跑满带宽。
+  投屏起不来(设备注册被拒/会话失效)时自动退到 JCE 25312 原生源，并用
+  cast_retry 计时，三分钟后再试投屏，不会一直钉在慢的源上
+- 兜底：JCE 原生源一次给 5 分钟/约 54 片的窗口；bkliveinfo 排最后
+  （它只给得动 m3u8 地址，切片被 CDN 挡成 403，须新旧切片都验证可下才收）
+- 限流：jacc.ysp.cctv.cn 自 2026-11 起对单 IP 限流，间隔 5~8 秒就回
+  「您的操作过于频繁，请稍后再试」，10 秒以上才放行。所以 JCE 请求统一过
+  _jce_gate()（JCE_MIN_INTERVAL / JCE_GATE_WAIT / JCE_BLOCK_SECONDS）：
+  本地排队，被服务端限流则冷却 20 秒。被闸门挡住时抛 RefreshSkip，
+  这次刷新直接跳过，不算通道故障；刷新周期也从 2 秒放宽到 30 秒一轮
+- 慢源检测：JCE 切片连续两片下载失败、或单片耗时超过该片时长 1.5 倍，
+  就判定这条 CDN 喂不动，自动切到投屏线路（Spider._note_slow）
 - 播放：localProxy 取代 ThreadingHTTPServer，不占端口；live_mode 可在
   代理滚动缓冲(proxy) 与 官方直连 302(redirect) 之间切换
 - 入口：live(直播 M3U) / site(点播分类+详情) / diag 三种模式共用同一份频道表
+- 新增「央视节目」分类：央视网公开链路（栏目页 TOPC 号 -> 栏目视频列表 -> vdn 的 hls_url），
+  追剧/看回放全部是官方 m3u8 直链，免密钥、免代理、无广告，手机和电视盒子都能直接播
+- 卫视修复（2026-11）：卫视原先只能走 JCE 25312，而 jacc 对单 IP 是「约 10 秒
+  才放行一次」的硬限流，31 个台互相排队，播放器十几秒就超时 → 卫视基本都不能看。
+  现在没有投屏线路的台（卫视 / 剧场 / CETV1 / 国学）改走 bkliveinfo 的直通：
+  取到带 token 的直播列表后重建成标准 m3u8（丢掉 #EXT-QQHLS-* 私有标签），
+  切片用绝对直链、不再套本地代理。一次取址约 1.5~2 秒，完全不吃 jacc 名额；
+  bk 连续取不到可播列表时（CDN 会封突发请求）自动整体停用 5 分钟并回落 JCE 缓冲。
+  注意：新疆卫视在央视频侧没有直播信号（bk 回「节目已结束」、JCE 回 404），
+  不是脚本问题，这一路只能等官方恢复。
 - 依赖：纯标准库，内置纯 Python AES-256-GCM 与 RSA-OAEP，不需要装加解密包
 """
 
@@ -81,10 +99,24 @@ def format_remarks(brand="央视频", meta=""):
 UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
 WINDOW = 300
 REFRESH_INTERVAL = 2
-IDLE_TIMEOUT = 300
+IDLE_TIMEOUT = 90
 MAX_SEGS = 400
 PLAYLIST_WINDOW = 8
+CHUNK_CACHE_SEGS = 4           # 内存里留几片，供播放器重试
+CHUNK_CACHE_BYTES = 32 * 1024 * 1024
 HTTP_TIMEOUT = 12
+
+# ---- 卫视专用：bk(bkliveinfo) 直通 ----
+# 卫视在央视频里没有投屏(高码)可用，只能靠 JCE 25312；而 jacc 对单 IP 是
+# 约 10 秒才放行一次，31 个台同时点开必然互相排队，播放器十几秒就超时报
+# "暂无数据"——这就是卫视"基本都不能看"的根因。bk 接口能直接给出带 token
+# 的 m3u8，一次取址 0.5 秒，完全不走 jacc 闸门，所以卫视改成走 bk 直通。
+BK_ATTEMPTS = 5           # 同一份 token 有约一半概率签不出可下切片，多试几轮
+BK_OK_TTL = 12            # 一条验证通过的 token 认为可用多久(秒)
+BK_HEAD_TTL = 2           # 播放列表复用间隔(秒)
+PASS_CACHE_SEGS = 8       # 直通模式每台缓存几片
+PASS_FAIL_LIMIT = 3       # 连续几次取址失败就退回 JCE 缓冲
+PASS_TTL = 2.5            # 直通列表缓存(秒)，播放器轮询别每次都去签 token
 
 
 # ================================================================ JCE 协议
@@ -225,7 +257,56 @@ class DeadHostError(RuntimeError):
     pass
 
 
-def jce_timeshift_url(pid, sid, start, end, stream='fhd'):
+# ---------------------------------------------------------------- JCE 限流闸门
+# 2026-11 起 jacc.ysp.cctv.cn(25312) 对单 IP 限流：实测间隔 5s/8s 回「您的操作
+# 过于频繁，请稍后再试」，10s 以上才放行。原来用 2 秒一轮的滚动刷新，必然撞墙，
+# 一个频道都放不起来。所以这里做全局节流：同一 IP 任何时刻只允许这么密的请求。
+# 好在 JCE 一次能给 5 分钟(约 54 片)的窗口，节流后照样够播。
+JCE_MIN_INTERVAL = 11.0        # 两次 JCE 请求的最小间隔(秒)，实测 10 秒以上才放行
+JCE_BLOCK_SECONDS = 20.0       # 被服务端限流后的冷却时长(秒)
+JCE_GATE_WAIT = 11.0           # 排在闸门前时最多等多久，超时这次刷新就先跳过
+_JCE_GUARD = threading.Lock()
+_JCE_STATE = {'last': 0.0, 'blocked_until': 0.0}
+_JCE_THROTTLE_WORDS = ('频繁', '稍后', 'too frequent', 'frequent', 'too many')
+
+
+class RefreshSkip(RuntimeError):
+    """软失败：这次只是被本地闸门挡住，不算通道故障，也不该降级到别的源。"""
+    pass
+
+
+def _is_jce_throttle(msg):
+    text = str(msg or '').lower()
+    return any(word in text for word in _JCE_THROTTLE_WORDS)
+
+
+def _jce_gate(timeout=JCE_GATE_WAIT):
+    """拿一张 JCE 请求票。能等就等(最多 timeout 秒)，等不到抛 RefreshSkip。"""
+    deadline = time.time() + max(0.0, timeout)
+    while True:
+        with _JCE_GUARD:
+            now = time.time()
+            left = _JCE_STATE['blocked_until'] - now
+            if left > 0:
+                need = left
+            else:
+                gap = now - _JCE_STATE['last']
+                if gap >= JCE_MIN_INTERVAL:
+                    _JCE_STATE['last'] = now
+                    return
+                need = JCE_MIN_INTERVAL - gap
+        if time.time() + need > deadline:
+            raise RefreshSkip('jce 节流 %.1fs' % need)
+        time.sleep(need)
+
+
+def _jce_mark_throttled(seconds=JCE_BLOCK_SECONDS):
+    with _JCE_GUARD:
+        _JCE_STATE['blocked_until'] = max(_JCE_STATE['blocked_until'], time.time() + seconds)
+
+
+def jce_timeshift_url(pid, sid, start, end, stream='fhd', gate_wait=JCE_GATE_WAIT):
+    _jce_gate(gate_wait)
     w = W()
     w.string(pid, 0); w.string(sid, 1); w.long(start, 2); w.long(end, 3); w.string(stream, 4)
     body = w.out()
@@ -240,7 +321,11 @@ def jce_timeshift_url(pid, sid, start, end, stream='fhd'):
     if not resp_body: raise RuntimeError('bad response')
     m = R(resp_body).struct()
     err = m.get(0, 0)
-    if err != 0: raise RuntimeError(m.get(1, 'errCode=%s' % err))
+    if err != 0:
+        msg = m.get(1, 'errCode=%s' % err)
+        if _is_jce_throttle(msg):
+            _jce_mark_throttled()
+        raise RuntimeError(msg)
     url = m.get(2, '')
     if not url: raise RuntimeError('empty m3u8')
     if 'liverecord.video.cloud.cctv.com' in url:
@@ -364,6 +449,216 @@ def bk_playurls(channel_id, live_pid, defn='fhd'):
     if not urls: raise RuntimeError('no playurl')
     urls.sort(key=lambda u: (0 if 'bklive-' in u else 1, u))
     return urls
+
+
+# ---- bk 直通取址：卫视专用 ----
+# bk 的 token 大约一半概率签不出可下切片(整张列表全 403)，换一次 cKey 就好，
+# 所以这里多试几轮直到有一份列表的首/中切片真能下 1KB 为止。
+# 但 bkliveinfo 的 CDN 也不喜欢瞬间来一堆 token：短时间开几十个台会被整段封
+# (之后连正常请求都回 403)，所以签 token 统一过 _bk_gate() 串行化。
+BK_MIN_INTERVAL = 1.2           # 两次 bk 签 token 的最小间隔(秒)
+BK_BAN_SECONDS = 300.0          # 连续取不到可播列表就整体停用 bk 五分钟
+BK_BAN_STREAK = 6
+_BK_GUARD = threading.Lock()
+_BK_STATE = {'last': 0.0, 'blocked_until': 0.0, 'streak': 0}
+
+
+def _bk_available():
+    with _BK_GUARD:
+        return time.time() >= _BK_STATE['blocked_until']
+
+
+def _bk_note(ok):
+    with _BK_GUARD:
+        if ok:
+            _BK_STATE['streak'] = 0
+            return
+        _BK_STATE['streak'] += 1
+        if _BK_STATE['streak'] >= BK_BAN_STREAK:
+            _BK_STATE['streak'] = 0
+            _BK_STATE['blocked_until'] = max(_BK_STATE['blocked_until'],
+                                             time.time() + BK_BAN_SECONDS)
+            _log('bk 连续取址失败，暂停 %d 秒，卫视先走 JCE' % int(BK_BAN_SECONDS))
+
+_BK_HDRS = (
+    {'User-Agent': UA},
+    {'User-Agent': UA, 'Referer': 'https://live.cctv.cn/'},
+)
+
+
+def _bk_gate():
+    while True:
+        with _BK_GUARD:
+            now = time.time()
+            left = _BK_STATE['blocked_until'] - now
+            if left > 0:
+                time.sleep(min(left, 3.0))
+                continue
+            gap = now - _BK_STATE['last']
+            if gap >= BK_MIN_INTERVAL:
+                _BK_STATE['last'] = now
+                return
+            need = BK_MIN_INTERVAL - gap
+        time.sleep(need)
+
+
+def _bk_block(seconds=25.0):
+    with _BK_GUARD:
+        _BK_STATE['blocked_until'] = max(_BK_STATE['blocked_until'], time.time() + seconds)
+
+
+def _b64(text):
+    return base64.urlsafe_b64encode(str(text).encode('utf-8')).decode().rstrip('=')
+
+
+def _unb64(text):
+    raw = str(text)
+    pad = '=' * (-len(raw) % 4)
+    return base64.urlsafe_b64decode(raw + pad).decode('utf-8')
+
+
+def _m3u_seq(text):
+    for line in text.splitlines():
+        if line.startswith('#EXT-X-MEDIA-SEQUENCE:'):
+            try:
+                return int(line.split(':', 1)[1].strip())
+            except ValueError:
+                return None
+    return None
+
+
+def _follow_variant(text, final, headers):
+    """主列表时挑第一条子流再拉一次。"""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip().startswith('#EXT-X-STREAM-INF'):
+            for j in range(i + 1, len(lines)):
+                s = lines[j].strip()
+                if s and not s.startswith('#'):
+                    sub = urllib.parse.urljoin(final, s)
+                    st, body, _ = _http('GET', sub, headers, None, 8)
+                    if st < 200 or st >= 300:
+                        raise RuntimeError('bk variant HTTP %d' % st)
+                    return sub, body.decode('utf-8', 'replace')
+            break
+    return final, text
+
+
+def _bk_fetch_playlist(url, headers):
+    st, body, _ = _http('GET', url, headers, None, 6)
+    if st < 200 or st >= 300:
+        raise RuntimeError('bk playlist HTTP %d' % st)
+    text = body.decode('utf-8', 'replace')
+    final, text = _follow_variant(text, url, headers)
+    if not _parse_m3u8(text, final):
+        raise RuntimeError('bk 空列表')
+    return final, text
+
+
+def _clean_m3u8(text, final):
+    """把 qqlive 的 bk 列表重建成标准 m3u8：只留标准标签，切片用绝对直链。
+
+    bk 的原始列表带一堆 #EXT-QQHLS-* 私有标签(#EXT-SID / SEGMENT_RANGE /
+    MACHINEID / START-TIME)，正规播放器(TV 上的 32 位 OK影视这类老壳子)
+    对未知标签的处理各不相同，实测有台会直接把 App 带崩；切片也不该再套
+    本地代理(点播/直播都多一跳，长 URL 还容易踩内存)。所以这里彻底重建。
+    """
+    seq = _m3u_seq(text)
+    keys = []
+    extinf = None
+    durs = []
+    out = []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low.startswith('#ext-x-key'):
+            keys.append(s)
+            continue
+        if low.startswith('#extinf'):
+            extinf = s
+            continue
+        if s.startswith('#'):
+            continue    # 私有标签 / PDT / VERSION / ALLOW-CACHE 一律丢掉，下面统一重建
+        url = urllib.parse.urljoin(final, s)
+        if not url.lower().startswith(('http://', 'https://')):
+            continue
+        if extinf is None:
+            continue
+        dur = _duration(extinf)
+        out.append(extinf)
+        out.append(url)
+        durs.append(dur)
+        extinf = None
+    if not durs:
+        return ''
+    target = max(4, int(max(durs) + 0.5))
+    head = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:%d' % target]
+    if seq is not None:
+        head.append('#EXT-X-MEDIA-SEQUENCE:%d' % seq)
+    head += keys
+    return '\n'.join(head + out) + '\n'
+
+
+def _duration(text):
+    try:
+        return float(str(text).split(':', 1)[1].split(',')[0])
+    except Exception:
+        return 0.0
+
+
+def _bk_pick_list(ch, force=False):
+    """拿一份当前真的能播的 bk 直播列表。返回 (文本, 最终地址, 请求头)。"""
+    now = time.time()
+    if not force and ch.bk_url and now - ch.bk_ok < BK_OK_TTL:
+        for _ in range(2):
+            try:
+                final, text = _bk_fetch_playlist(ch.bk_url, ch.bk_hdr)
+                return text, final, ch.bk_hdr
+            except Exception as error:
+                _log('%s bk token 重试: %s' % (ch.slug, str(error)[:60]))
+                time.sleep(0.3)
+        ch.bk_url = ''
+    last = ''
+    # 刚失败过(全局 streak 已经有数)就别再硬磕十秒，卫视要尽快回落到 JCE，
+    # 不然播放器等不到地址就报"连接超时"。
+    budget = 4.0 if _BK_STATE['streak'] >= 2 else 7.0
+    deadline = time.time() + budget
+    hard = 0
+    while time.time() < deadline:
+        try:
+            _bk_gate()
+            urls = bk_playurls(ch.sid, ch.pid, ch.defn)
+        except Exception as error:
+            last = str(error)[:80]
+            hard += 1
+            if hard >= 3:
+                break
+            continue
+        for u in urls[:3]:
+            for hdr in _BK_HDRS:
+                if time.time() > deadline:
+                    break
+                try:
+                    final, text = _bk_fetch_playlist(u, hdr)
+                except Exception as error:
+                    last = str(error)[:80]
+                    if 'HTTP 40' in last:
+                        hard += 1
+                    continue
+                segs = _parse_m3u8(text, final)
+                if not _probe_segment(segs[len(segs) // 2][2], hdr):
+                    last = 'bk 切片不可下载(CDN 403)'
+                    hard += 1
+                    continue
+                ch.bk_url, ch.bk_hdr, ch.bk_ok = final, hdr, time.time()
+                _bk_note(True)
+                return text, final, hdr
+            if hard >= 3 and time.time() >= deadline - 1:
+                break
+    _bk_note(False)
+    raise RuntimeError(last or 'bk playlist failed')
 
 
 # ================================================================ 央视高码内核 (协议源自 ysp-live v9.0)
@@ -1853,7 +2148,7 @@ def _fetch_logo_bytes(slug, name):
 # ================================================================ 活流状态
 
 class _ChannelState:
-    def __init__(self, slug, name, sid, pid, defn, mode):
+    def __init__(self, slug, name, sid, pid, defn, mode, passable=False):
         self.slug = slug; self.name = name
         self.sid = sid; self.pid = pid; self.defn = defn
         self.lock = threading.Lock()
@@ -1862,7 +2157,26 @@ class _ChannelState:
         self.last_access = 0.0; self.thread = None
         self.last_error = ''
         self.mode = mode
+        self.slow = 0            # 连续几片下载慢于实时
+        self.cast_retry = 0.0    # 投屏线路失败后，到这个时间点再重试
+        # 最近下好的切片：投屏切片的 wsSecret 是一次性令牌，同一个地址第二次拉
+        # 必然 403，播放器重试/回跳时只能命中这里
+        self.chunks = {}
+        self.chunks_bytes = 0
         self._starting = False
+        # ---- 卫视/无投屏频道 的 bk 直通 ----
+        # 没有投屏(高码)线路的台只能靠 JCE，而 jacc 单 IP 约 10 秒才放一次，
+        # 这类台统统改走 bk 直通，点开就有画面，也不用抢那个名额。
+        self.sat = bool(passable)
+        self.bk_url = ''         # 验证通过的 bk 播放列表地址
+        self.bk_hdr = None       # 这条链要带的请求头
+        self.bk_ok = 0.0         # 上面那条链最后一次验证成功的时间
+        self.bk_fail = 0         # 连续取址失败次数，够了就退回 JCE 缓冲
+        self.seg_cache = {}      # 直通模式切片缓存 {b64: bytes}
+        self.seg_bytes = 0
+        self.pass_body = ''      # 最近一次成功的直通列表(网络抖一下时先拿它顶着)
+        self.pass_at = 0.0
+        self.win = 3 if self.sat else PLAYLIST_WINDOW
 
 
 CHANNEL_STATE = {}
@@ -1870,8 +2184,11 @@ CHANNEL_STATE = {}
 for c in CHANNELS:
     slug, name, sid, pid, defn, live_id = c[0], c[1], c[2], c[3], c[4], c[5]
     if sid and pid:
-        native_mode = 'bk' if slug in FORCE_BK else 'jce'
-        CHANNEL_STATE[slug] = _ChannelState(slug, name, sid, pid, defn, native_mode)
+        # 首选投屏(高码)线路：实测它走 liveali-tpgq.cctv.cn，能跑满带宽；
+        # 而 JCE 的回看 CDN 被限到十几 KB/s，一个 fhd 切片要两三分钟，喂不动播放器。
+        # 投屏起不来时 _do_refresh 会自动退到 JCE 原生源。
+        mode = 'cast' if live_id else 'jce'
+        CHANNEL_STATE[slug] = _ChannelState(slug, name, sid, pid, defn, mode, passable=not live_id)
     if live_id:
         CHANNEL_STATE[slug + CAST_SLUG_SUFFIX] = _ChannelState(
             slug + CAST_SLUG_SUFFIX, name, '', '', defn, 'cast')
@@ -1883,10 +2200,13 @@ def _seg_key(url, pdt):
     return p.scheme + '://' + p.netloc + p.path
 
 
-def _append_segments(ch, segs):
+def _append_segments(ch, segs, seq0=None):
     with ch.lock:
-        for dur, pdt, url in segs:
-            key = _seg_key(url, pdt)
+        for i, item in enumerate(segs):
+            dur, pdt, url = item[0], item[1], item[2]
+            # bk 每次换 token 都会把同一条切片重新签成新地址，只用 URL 当键会把
+            # 同一段内容重复塞进缓冲(播放器看着像跳帧/回退)，所以按播放序号去重。
+            key = 'seq:%d' % (seq0 + i) if seq0 is not None else _seg_key(url, pdt)
             if key in ch.segments:
                 ch.segments[key][3] = url
                 continue
@@ -1927,52 +2247,67 @@ def _jce_refresh(ch):
     return True
 
 
+def _probe_segment(url, headers):
+    """只取 1KB 验一下这个切片真能不能下。
+
+    bk 的 m3u8 现在照样能取到地址，但 CDN 对切片做了鉴权/未落地，
+    新切片一律 403。不先验一下就把地址塞进缓冲，播放器会在切片上反复报错。
+    """
+    probe = dict(headers or {})
+    probe['Range'] = 'bytes=0-1023'
+    try:
+        st, body, _ = _http('GET', url, probe, None, HTTP_TIMEOUT)
+    except Exception:
+        return False
+    return 200 <= st < 300 and bool(body)
+
+
 def _bk_refresh(ch):
-    ch.headers = {'User-Agent': UA, 'Referer': 'https://live.cctv.cn/'}
-    urls = bk_playurls(ch.sid, ch.pid, ch.defn)
-    last_err = ''
-    for u in urls:
-        try:
-            hb = {'User-Agent': UA, 'Referer': 'https://live.cctv.cn/',
-                  'Accept': 'application/vnd.apple.mpegurl,application/json,*/*'}
-            st, body, _ = _http('GET', u, hb, None, HTTP_TIMEOUT)
-            if st < 200 or st >= 300:
-                raise RuntimeError('bk playlist HTTP %d' % st)
-            text = body.decode('utf-8', 'replace'); final = u
-            lines = text.splitlines()
-            for i, ln in enumerate(lines):
-                if ln.strip().startswith('#EXT-X-STREAM-INF'):
-                    for j in range(i + 1, len(lines)):
-                        s = lines[j].strip()
-                        if s and not s.startswith('#'):
-                            sub = urllib.parse.urljoin(final, s)
-                            st2, body2, _ = _http('GET', sub, {'User-Agent': UA}, None, HTTP_TIMEOUT)
-                            if st2 < 200 or st2 >= 300:
-                                raise RuntimeError('bk variant HTTP %d' % st2)
-                            text = body2.decode('utf-8', 'replace'); final = sub
-                            break
-                    break
-            segs = _parse_m3u8(text, final)
-            if segs:
-                _append_segments(ch, segs)
-                return True
-        except Exception as e:
-            last_err = '%s: %s' % (type(e).__name__, e); continue
-    raise RuntimeError(last_err or 'bk playlist failed')
+    """bk 兜底/卫视原生源：取一份可用的直播列表塞进滚动缓冲。"""
+    text, final, headers = _bk_pick_list(ch)
+    ch.headers = dict(headers or {'User-Agent': UA})
+    segs = _parse_m3u8(text, final)
+    if not segs:
+        raise RuntimeError('bk empty playlist')
+    _append_segments(ch, segs, _m3u_seq(text))
+    return True
 
 
 def _refresh_native(ch):
-    if ch.mode == 'bk':
-        try: return _bk_refresh(ch)
-        except Exception as e:
-            _log('%s bk failed (%s), fallback jce' % (ch.slug, e))
-            ch.mode = 'jce'
-            return _jce_refresh(ch)
+    """原生源：卫视优先 bk（0.5 秒取址，不占 jacc 名额），其余走 JCE。
+
+    bk 只在高危情况下当备胎的老逻辑保留给频道类(CCTV)：JCE 回死链 CDN 时才试。
+    """
+    if ch.sat and ch.bk_fail < PASS_FAIL_LIMIT and _bk_available():
+        try:
+            ok = _bk_refresh(ch)
+            ch.mode = 'bk'
+            ch.slow = 0
+            ch.bk_fail = 0
+            return ok
+        except Exception as error:
+            ch.bk_fail += 1
+            ch.last_error = 'bk: %s' % str(error)[:80]
+            _log('%s bk 取址失败(%d): %s' % (ch.slug, ch.bk_fail, str(error)[:60]))
+            # 缓冲里还有整窗口的内容，这一轮先算过，别急着去抢 jacc 名额
+            if ch.order:
+                return True
+            if ch.bk_fail < PASS_FAIL_LIMIT:
+                raise
     try:
-        return _jce_refresh(ch)
+        ok = _jce_refresh(ch)
+        ch.mode = 'jce'
+        ch.slow = 0
+        return ok
     except DeadHostError:
+        ok = _bk_refresh(ch)
         ch.mode = 'bk'
-        return _bk_refresh(ch)
+        return ok
+    except Exception as error:
+        # 一次都没取到流(首开或缓冲耗尽)：还有投屏线路就直接切过去
+        if not ch.order and _switch_to_cast(ch, '原生源不可用: %s' % error):
+            return True
+        raise
 
 
 def _cast_fetch(url, headers):
@@ -1997,6 +2332,33 @@ def _pick_variant(text, final, headers):
     return text, final
 
 
+def _has_cast_source(slug):
+    info = CHANNEL_MAP.get(_base_slug(slug)) or {}
+    return bool(info.get('cast'))
+
+
+def _switch_to_cast(ch, reason=''):
+    """把这条通道改走投屏(高码)线路。
+
+    为什么要这一步：JCE 的回看 CDN(tlivecloud-playback-cdn) 现在被限到十几 KB/s，
+    一个 fhd 切片要两三分钟，根本喂不动播放器；而投屏线路的 CDN
+    (liveali-tpgq.cctv.cn) 能跑满带宽。所以 JCE 失败或连续卡顿时自动切过去。
+    """
+    if ch.mode == 'cast' or not _has_cast_source(ch.slug) or time.time() < ch.cast_retry:
+        return False
+    with ch.lock:
+        ch.segments.clear(); ch.order.clear(); ch.seq = 0
+    ch.mode = 'cast'
+    ch.slow = 0
+    ch.last_error = ''
+    _log('switch %s -> cast (%s)' % (ch.slug, reason))
+    try:
+        threading.Thread(target=_refresh_once, args=(ch,), daemon=True).start()
+    except Exception:
+        pass
+    return True
+
+
 def _cast_refresh(ch):
     """源2：设备投屏（模拟电视接收端，签名换高码流）。"""
     base = _base_slug(ch.slug)
@@ -2014,13 +2376,35 @@ def _cast_refresh(ch):
     return True
 
 
+def _do_refresh(ch):
+    """按当前模式取一轮流：投屏优先，投屏起不来退原生源，过几分钟再试投屏。"""
+    if ch.mode == 'cast':
+        if _has_cast_source(ch.slug):
+            try:
+                return _cast_refresh(ch)
+            except Exception as error:
+                ch.cast_retry = time.time() + 180
+                ch.mode = 'jce'
+                _log('refresh %s: cast 失败(%s)，先走原生源' % (ch.slug, str(error)[:60]))
+                return _refresh_native(ch)
+        ch.mode = 'jce'
+    if time.time() >= ch.cast_retry and _has_cast_source(ch.slug):
+        ch.mode = 'cast'
+        return _do_refresh(ch)
+    return _refresh_native(ch)
+
+
 def _refresh_once(ch):
     t0 = time.time()
     try:
-        ok = _cast_refresh(ch) if ch.mode == 'cast' else _refresh_native(ch)
+        ok = _do_refresh(ch)
         _log('refresh %s: ok=%s %.2fs segs=%d'
              % (ch.slug, ok, time.time() - t0, len(ch.order)))
         return ok
+    except RefreshSkip as e:
+        # 只是被闸门挡了一下：手里的缓冲还有 5 分钟内容，这次不算失败
+        _log('refresh %s: skip %s' % (ch.slug, e))
+        return True
     except Exception as e:
         ch.last_error = ('%s: %s' % (type(e).__name__, e))[:120]
         _log('refresh %s: FAIL %.2fs %s'
@@ -2033,7 +2417,16 @@ def _refresh_loop(ch):
     while time.time() - ch.last_access < IDLE_TIMEOUT:
         ok = _refresh_once(ch)
         fails = 0 if ok else fails + 1
-        time.sleep(REFRESH_INTERVAL if fails < 3 else 15)
+        if fails >= 3:
+            time.sleep(15)
+        elif ch.mode == 'jce':
+            # 一次 JCE 就给 5 分钟窗口，30 秒刷一次足够；真正的频率由 _jce_gate 压住
+            time.sleep(30)
+        else:
+            time.sleep(REFRESH_INTERVAL)
+    # 没人看了就把整片缓存放掉，别一直占着几十 MB
+    ch.chunks.clear()
+    ch.chunks_bytes = 0
 
 
 def _ensure_channel(ch):
@@ -2146,7 +2539,26 @@ class _Net(object):
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
         with urllib.request.urlopen(request, timeout=timeout, context=context) as stream:
-            return _Resp(stream.status, stream.read(), dict(stream.headers))
+            return _Resp(stream.status, self._read_all(stream, timeout), dict(stream.headers))
+
+    @staticmethod
+    def _read_all(stream, timeout):
+        """整段读完，但给一个总时限。
+
+        urllib 的 timeout 只管单次 recv：CDN 从源站慢慢吐一个刚生成的切片时，
+        每次 recv 都不超时、整体却能挂几分钟，播放器就一直卡着等。
+        这里加总时限 + 单次短超时，宁可失败让播放器换一片。
+        """
+        budget = max(float(timeout), 1.0) * 2.0
+        deadline = time.time() + budget
+        chunks = []
+        while True:
+            if time.time() > deadline:
+                raise RuntimeError('download too slow (%.0fs)' % budget)
+            piece = stream.read(65536)
+            if not piece:
+                return b''.join(chunks)
+            chunks.append(piece)
 
     @staticmethod
     def _http_error(error):
@@ -2395,7 +2807,7 @@ class Spider(SpiderBase):
         self.epg_xml = EPG_XML_URL
         self.epg_ids = {}
         self.logo_mode = "direct"
-        self.wait = 12.0
+        self.wait = 15.0
         self.cast_wait = 20.0
         self.holdback = 1
         self.cast_entries = False
@@ -2428,9 +2840,9 @@ class Spider(SpiderBase):
         self.cast_entries = bool(opts.get("cast_entries", True))
         DIRECT = bool(opts.get("direct", False))
         try:
-            self.wait = max(3.0, float(opts.get("wait") or 12))
+            self.wait = max(3.0, float(opts.get("wait") or 15))
         except (TypeError, ValueError):
-            self.wait = 12.0
+            self.wait = 15.0
         try:
             self.cast_wait = max(3.0, float(opts.get("cast_wait") or 20))
         except (TypeError, ValueError):
@@ -2505,7 +2917,10 @@ class Spider(SpiderBase):
         else:
             play_from = "央视频源1"
             play_url = "超清$%s" % base
-            desc = "【📺 央视频直播】\n频道: %s\n线路: JCE/bk 原生源" % info["name"]
+            if base.endswith("ws") or base in ("cetv1", "guoxue"):
+                desc = "【📺 央视频直播】\n频道: %s\n线路: bk 直通(卫视专线，取不到自动退 JCE)" % info["name"]
+            else:
+                desc = "【📺 央视频直播】\n频道: %s\n线路: JCE/bk 原生源" % info["name"]
         self._warm(slug)
         desc = desc.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         return {"list": [{
@@ -2516,16 +2931,6 @@ class Spider(SpiderBase):
             "vod_content": desc,
             "vod_play_from": play_from,
             "vod_play_url": play_url,
-        }]}
-        desc = desc.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        return {"list": [{
-            "vod_id": slug, "vod_name": info["name"],
-            "vod_pic": self._logo(base, info["name"]),
-            "vod_actor": self.brandActor, "vod_director": self.brandDirector,
-            "vod_remarks": "央视频 | 直播",
-            "vod_content": desc,
-            "vod_play_from": "$$$".join(parts_from),
-            "vod_play_url": "$$$".join(parts_url),
         }]}
 
     def searchContent(self, key, quick, pg="1"):
@@ -2603,6 +3008,14 @@ class Spider(SpiderBase):
             ch = CHANNEL_STATE.get(slug)
             if ch is None:
                 return [404, "text/plain; charset=utf-8", "央视频: 未知频道 " + slug]
+            if query.get("u"):
+                return self._pass_seg(ch, query["u"])
+            if ch.sat and ch.bk_fail < PASS_FAIL_LIMIT and _bk_available():
+                # 卫视直通：直接把 bk 的直播列表改写后交给播放器，
+                # 不用等 jacc 那 10 秒一次的闸门，点开就能出画面。
+                served = self._pass_playlist(ch)
+                if served is not None:
+                    return served
             if query.get("seq"):
                 return self._chunk(ch, query["seq"])
             want_redirect = self.live_mode == "redirect"
@@ -2620,6 +3033,70 @@ class Spider(SpiderBase):
             return [502, "text/plain; charset=utf-8",
                     "央视频: %s: %s" % (type(error).__name__, error)]
 
+    def _pass_playlist(self, ch):
+        """卫视直通：取一份当前可用的 bk 列表，重建成标准 m3u8 交给播放器。
+
+        切片用绝对直链（不再套本地代理），列表缓 PASS_TTL 秒，
+        免得播放器每轮轮询都去签一次 token（既慢又容易被 CDN 记账）。
+        """
+        ch.last_access = time.time()
+        age = time.time() - ch.pass_at
+        if ch.pass_body and age < PASS_TTL:
+            return [200, 'application/vnd.apple.mpegurl', ch.pass_body,
+                    {'Cache-Control': 'no-cache, no-store'}]
+        stale = bool(ch.pass_body) and age < 15
+        try:
+            text, final, headers = _bk_pick_list(ch)
+        except Exception as error:
+            ch.bk_fail += 1
+            ch.last_error = 'bk: %s: %s' % (type(error).__name__, error)
+            _log('pass %s 失败(%d): %s' % (ch.slug, ch.bk_fail, ch.last_error[:90]))
+            # 网络抖一下(599/超时)不该让正在看的画面断掉：十几秒内的旧列表照样能用
+            if stale:
+                _log('pass %s 用缓存列表顶上' % ch.slug)
+                return [200, 'application/vnd.apple.mpegurl', ch.pass_body,
+                        {'Cache-Control': 'no-cache, no-store'}]
+            return None
+        body = _clean_m3u8(text, final)
+        if not body:
+            ch.bk_fail += 1
+            ch.last_error = 'bk: 列表没有切片'
+            return None
+        ch.mode = 'pass'
+        ch.bk_fail = 0
+        ch.headers = dict(headers or {'User-Agent': UA})
+        ch.pass_body, ch.pass_at = body, time.time()
+        return [200, 'application/vnd.apple.mpegurl', body,
+                {'Cache-Control': 'no-cache, no-store'}]
+
+    def _pass_seg(self, ch, raw):
+        """直通模式的切片：按原地址回源，失败重试两次，最近几片留在内存里。"""
+        ch.last_access = time.time()
+        hit = ch.seg_cache.get(raw)
+        if hit:
+            return [200, 'video/mp2t', hit, {'Cache-Control': 'no-cache, no-store'}]
+        try:
+            url = _unb64(raw)
+        except Exception:
+            return [400, 'text/plain; charset=utf-8', '央视频: bad seg']
+        headers = dict(ch.headers or {'User-Agent': UA})
+        for _ in range(3):
+            try:
+                st, body, _ = _http('GET', url, headers, None, 12)
+                if 200 <= st < 300 and body:
+                    with ch.lock:
+                        if raw not in ch.seg_cache:
+                            ch.seg_cache[raw] = body
+                            ch.seg_bytes += len(body)
+                            while len(ch.seg_cache) > PASS_CACHE_SEGS:
+                                old = next(iter(ch.seg_cache))
+                                ch.seg_bytes -= len(ch.seg_cache.pop(old))
+                    return [200, 'video/mp2t', body, {'Cache-Control': 'no-cache, no-store'}]
+            except Exception:
+                pass
+            time.sleep(0.2)
+        return [502, 'text/plain; charset=utf-8', '央视频: 切片失败']
+
     def _playlist(self, ch):
         """返回滚动播放列表。
 
@@ -2633,6 +3110,9 @@ class Spider(SpiderBase):
         if not ready:
             _start_channel(ch)
         timeout = self.cast_wait if ch.mode == "cast" else self.wait
+        if ch.sat and not _bk_available():
+            # bk 被临时停用时卫视只能排队等 JCE 闸门；别让播放器等过超时线
+            timeout = min(timeout, 9.0)
         owner = self._first_ready(candidates, timeout)
         if owner is None:
             detail = " | ".join("%s:%s" % (c.slug, c.last_error or "超时")
@@ -2656,14 +3136,15 @@ class Spider(SpiderBase):
 
     def _render(self, ch):
         holdback = max(0, int(getattr(self, "holdback", 1)))
+        win = max(2, int(getattr(ch, "win", PLAYLIST_WINDOW)))
         with ch.lock:
             keys = list(ch.order)
             segs = [ch.segments[k] for k in keys if k in ch.segments]
             # 尾部保留 holdback 个切片：刚抓到的那片可能还没落地，播到会卡一下
             if holdback and len(segs) > holdback + 1:
-                window = segs[-(PLAYLIST_WINDOW + holdback):-holdback]
+                window = segs[-(win + holdback):-holdback]
             else:
-                window = segs[-PLAYLIST_WINDOW:] if segs else []
+                window = segs[-win:] if segs else []
         if not window:
             return [503, "text/plain; charset=utf-8",
                     "央视频: 暂无数据 %s" % (ch.last_error or "抓取中")]
@@ -2682,6 +3163,16 @@ class Spider(SpiderBase):
         return [200, "application/vnd.apple.mpegurl", "\n".join(out) + "\n",
                 {"Cache-Control": "no-cache, no-store"}]
 
+    # ---- 源失效判定：连续两片拿不下来就换投屏 ----
+    @staticmethod
+    def _note_slow(ch, why):
+        """JCE 的切片下载失败或慢于实时，累计两次就切到投屏线路。"""
+        if ch.mode != 'jce':
+            return
+        ch.slow += 1
+        if ch.slow >= 2:
+            _switch_to_cast(ch, why)
+
     def _chunk(self, ch, raw_seq):
         try:
             seq = int(raw_seq)
@@ -2690,28 +3181,52 @@ class Spider(SpiderBase):
         ch.last_access = time.time()
         with ch.lock:
             url = None
+            seg = None
             for key in ch.order:
-                seg = ch.segments.get(key)
-                if seg and seg[0] == seq:
-                    url = seg[3]
+                item = ch.segments.get(key)
+                if item and item[0] == seq:
+                    url, seg = item[3], item
                     break
         if not url:
             return [404, "text/plain; charset=utf-8", "央视频: 切片已过期"]
+        hit = ch.chunks.get(seq)
+        if hit:
+            return [200, "video/mp2t", hit, {"Cache-Control": "no-cache, no-store"}]
         cached = TS_CACHE.get(url)
         if cached is not None:
             return [200, "video/mp2t", cached, {"Cache-Control": "no-cache, no-store"}]
         headers = ch.headers or {"User-Agent": UA}
+        started = time.time()
         try:
             if ch.mode == "cast":
                 status, body, _ = _cast_client().get(url, headers)
             else:
-                status, body, _ = _http("GET", url, headers, None, 20)
+                # 不给太长的宽限：JCE 回看 CDN 限速时一片要一两分钟，等下去只会
+                # 让播放器白转圈，不如快点失败（_note_slow 会记一笔并考虑换源）
+                status, body, _ = _http("GET", url, headers, None, 8)
         except Exception as error:
+            self._note_slow(ch, '切片下载失败(%s)' % type(error).__name__)
             return [502, "text/plain; charset=utf-8",
                     "央视频: 切片错误 %s" % type(error).__name__]
         if status < 200 or status >= 300 or not body:
+            self._note_slow(ch, '切片 HTTP %d' % status)
             return [502, "text/plain; charset=utf-8", "央视频: 切片 HTTP %d" % status]
         TS_CACHE.put(url, body)
+        # 顺手留几片在内存里，供播放器重试/回跳；一次性令牌的地址重拉不了
+        ch.chunks[seq] = body
+        ch.chunks_bytes += len(body)
+        while len(ch.chunks) > 1 and (ch.chunks_bytes > CHUNK_CACHE_BYTES or len(ch.chunks) > CHUNK_CACHE_SEGS):
+            old = next(iter(ch.chunks))
+            ch.chunks_bytes -= len(ch.chunks.pop(old))
+        # 下载一片花的功夫比这片本身还长 = 这条 CDN 已经喂不动了，
+        # 连续两片都这样同样换到投屏(高码)线路，别让播放器一直转圈。
+        if ch.mode == "jce":
+            seg_dur = float(seg[1] or 6.0) if seg else 6.0
+            watched = time.time() - started
+            if watched > max(8.0, seg_dur * 1.5):
+                self._note_slow(ch, '切片慢于实时(%.1fs)' % watched)
+            else:
+                ch.slow = 0
         return [200, "video/mp2t", body, {"Cache-Control": "no-cache, no-store"}]
 
     def _logo_bytes(self, slug):
@@ -2751,7 +3266,8 @@ class Spider(SpiderBase):
             return self._probe(slug, mode)
         lines = ["net: %s" % ("urllib(直连)" if DIRECT else "容器fetch优先/urllib兜底"),
                  "logo源: %s" % (_LOGO_BASE or "(未探测到)"),
-                 "频道总数: %d" % len(CHANNEL_STATE), ""]
+                 "频道总数: %d" % len(CHANNEL_STATE),
+                 "卫视直通(bk): %s" % ("可用" if _bk_available() else "暂停中(先用 JCE)"), ""]
         try:
             for line in CAST.status().splitlines():
                 lines.append(line)
@@ -2826,3 +3342,336 @@ class Spider(SpiderBase):
             CAST.prepare()
         except Exception as error:
             _log('cast prepare failed: %s' % error)
+
+
+# ================================================================ 央视节目（回看 / 点播）
+# 思路和桌面那个 App 一样：把央视频/央视网的播放线路拿出来直接给 TVBox 播。
+# 这一块只用央视网的公开链路，免密钥、免代理、无广告：
+#   栏目页 https://tv.cctv.com/lm/<slug>/  -> 里面的栏目号 TOPC...
+#   栏目视频列表 https://api.cntv.cn/NewVideo/getVideoListByColumn?id=TOPC...
+#   单集播放地址 https://vdn.apps.cntv.cn/api/getHttpVideoInfo.do?pid=<guid> 里的 hls_url
+# 拿到的都是标准 m3u8，TVBox / 手机 / 电视盒子都能直接播。
+
+LANMU = [
+    ('cctv1', 'xwlb', '新闻联播'),
+    ('cctv1', 'jrsf', '今日说法'),
+    ('cctv1', 'dwsj', '动物世界'),
+    ('cctv1', 'wjxw', '晚间新闻'),
+    ('cctv1', 'kjl', '开讲啦'),
+    ('cctv1', 'zdzy1', '正大综艺'),
+    ('cctv1', 'ryzr', '人与自然'),
+    ('cctv1', 'shts', '生活提示'),
+    ('cctv1', 'zhmz', '中华民族'),
+    ('cctv10', 'bjjt', '百家讲坛'),
+    ('cctv10', 'jkzl', '健康之路'),
+    ('cctv10', 'gzsbqlx', '跟着书本去旅行'),
+    ('cctv10', 'tsfx', '探索发现0'),
+    ('cctv10', 'dlzg', '地理·中国'),
+    ('cctv10', 'sskjx', '时尚科技秀'),
+    ('cctv10', 'dushu', '读书'),
+    ('cctv10', 'weidao', '味道'),
+    ('cctv10', 'cxjxs', '创新进行时'),
+    ('cctv11', 'jll', '角儿来了'),
+    ('cctv11', 'lycgwgs', '梨园闯关我挂帅'),
+    ('cctv11', 'cctvkzjy', 'CCTV空中剧院'),
+    ('cctv11', 'ymjr', '一鸣惊人1'),
+    ('cctv11', 'mjsc', '名家书场'),
+    ('cctv11', 'bblxb', '宝贝亮相吧'),
+    ('cctv11', 'jzdxt', '九州大戏台'),
+    ('cctv11', 'qcxy', '青春戏苑'),
+    ('cctv11', 'lyzk', '梨园周刊'),
+    ('cctv11', 'zgjjxyxjc', '中国戏曲像音像集萃'),
+    ('cctv12', 'fyjz', '普法剧场'),
+    ('cctv12', 'tianwang', '天网'),
+    ('cctv12', 'smx', '生命线'),
+    ('cctv12', 'ddgc', '道德观察'),
+    ('cctv12', 'yixian', '一线'),
+    ('cctv12', 'rexian12', '热线12'),
+    ('cctv12', 'xc', '现场'),
+    ('cctv13', 'jdft', '焦点访谈'),
+    ('cctv13', 'zwtx', '朝闻天下'),
+    ('cctv13', 'xwzbj', '新闻直播间'),
+    ('cctv13', 'xw30f', '新闻30分'),
+    ('cctv13', 'fzzx', '法治在线'),
+    ('cctv13', 'gtgz', '共同关注'),
+    ('cctv13', 'dfsk', '东方时空'),
+    ('cctv13', 'xinwen1j1', '新闻1+1'),
+    ('cctv13', 'gjsx', '国际时讯'),
+    ('cctv13', 'hqsx', '环球视线'),
+    ('cctv14', 'dfc', '大风车'),
+    ('cctv14', 'dhdfy', '动画大放映4'),
+    ('cctv14', 'xwddk', '新闻袋袋裤'),
+    ('cctv14', 'dmsj', '动漫世界'),
+    ('cctv14', 'xxzhs', '小小智慧树'),
+    ('cctv14', 'zhs', '智慧树'),
+    ('cctv14', 'zmdhp', '周末动画片'),
+    ('cctv14', 'yxcsn', '英雄出少年'),
+    ('cctv14', 'qqb', '七巧板'),
+    ('cctv14', 'klty', '快乐体验'),
+    ('cctv15', 'yxh', '乐享汇'),
+    ('cctv15', 'zgyyds', '中国音乐电视'),
+    ('cctv15', 'fhgy', '风华国乐5'),
+    ('cctv15', 'cctvyyt', 'CCTV音乐厅'),
+    ('cctv15', 'qqzwyybsb', '全球中文音乐榜上榜5'),
+    ('cctv15', 'yslsj', '影视留声机'),
+    ('cctv15', 'yyrs', '音乐人生'),
+    ('cctv15', 'mgzg', '民歌·中国'),
+    ('cctv15', 'yqyyb', '一起音乐吧'),
+    ('cctv15', 'yygkk', '音乐公开课'),
+    ('cctv16', 'ysldalpk', '艺术里的奥林匹克'),
+    ('cctv16', 'zbzx', '逐冰追雪'),
+    ('cctv16', 'amwq', '奥秘无穷'),
+    ('cctv17', 'lyxxc', '乐游新乡村'),
+    ('cctv17', 'cjnrx', '超级农人秀'),
+    ('cctv17', 'tybbt', '田园帮帮团'),
+    ('cctv17', 'gfj', '共富经'),
+    ('cctv17', 'sncds', '三农长短说'),
+    ('cctv17', 'snqyh', '三农群英汇'),
+    ('cctv17', 'szpzc', '谁知盘中餐'),
+    ('cctv17', 'ddjt', '大地讲堂'),
+    ('cctv17', 'xcdwt', '乡村大舞台'),
+    ('cctv17', 'xtzg', '乡土中国'),
+    ('cctv2', 'jjbxs', '经济半小时'),
+    ('cctv2', 'zcjkk', '职场健康课'),
+    ('cctv2', 'zgjjdjt', '中国经济大讲堂'),
+    ('cctv2', 'jjxxll', '经济信息联播'),
+    ('cctv2', 'duihua', '对话'),
+    ('cctv2', 'dysj', '第一时间'),
+    ('cctv2', 'xfzz', '消费主张'),
+    ('cctv2', 'hqcjlx', '天下财经'),
+    ('cctv2', 'hjcf', '回家吃饭'),
+    ('cctv2', 'scyd', '生财有道'),
+    ('cctv3', 'xgdd', '星光大道'),
+    ('cctv3', 'kmdj', '开门大吉'),
+    ('cctv3', 'hsll', '回声嘹亮'),
+    ('cctv3', 'yzyy', '越战越勇'),
+    ('cctv3', 'wdysqd', '我的艺术清单'),
+    ('cctv3', 'hj100m', '黄金100秒'),
+    ('cctv3', 'feichang6j1', '非常6+1'),
+    ('cctv3', 'xxfcf', '向幸福出发'),
+    ('cctv3', 'xfzd', '幸福账单'),
+    ('cctv3', 'zgwybd', '中国文艺报道'),
+    ('cctv5', 'ttkx', '体坛快讯'),
+    ('cctv5', 'tyxw', '体育新闻'),
+    ('cctv5', 'tysj', '体育世界'),
+    ('cctv5', 'txzq', '天下足球'),
+    ('cctv5', 'lqgy', '篮球公园'),
+    ('cctv5', 'zqzy', '足球之夜'),
+    ('cctv5', 'gjoz', '冠军欧洲'),
+    ('cctv5', 'jsdql', '健身动起来'),
+    ('cctv5', 'qpl', '棋牌乐'),
+    ('cctv6', 'zgdybd', '中国电影报道'),
+    ('cctv6', 'jryp', '今日影评'),
+    ('cctv6', 'sjdyzl', '世界电影之旅'),
+    ('cctv7', 'gfjszb', '国防军事早报'),
+    ('cctv7', 'zwgfjs', '正午国防军事'),
+    ('cctv7', 'jsbd', '军事报道'),
+    ('cctv7', 'fwxgc', '防务新观察'),
+    ('cctv7', 'jmxtx', '军迷行天下'),
+    ('cctv7', 'jwljl', '军武零距离'),
+    ('cctv7', 'jszgd', '军事制高点'),
+    ('cctv7', 'jskj', '军事科技'),
+    ('cctv8', 'xtj', '星推荐'),
+    ('cctv8', 'jshhk', '剧说很好看'),
+    ('cctv8', 'ysjlb', '影视俱乐部'),
+    ('cctv8', 'ystqs', '影视同期声'),
+]
+
+LANMU_CH = {
+    'cctv1': 'CCTV-1 综合',
+    'cctv2': 'CCTV-2 财经',
+    'cctv3': 'CCTV-3 综艺',
+    'cctv4': 'CCTV-4 中文国际',
+    'cctv5': 'CCTV-5 体育',
+    'cctv6': 'CCTV-6 电影',
+    'cctv7': 'CCTV-7 国防军事',
+    'cctv8': 'CCTV-8 电视剧',
+    'cctv9': 'CCTV-9 纪录',
+    'cctv10': 'CCTV-10 科教',
+    'cctv11': 'CCTV-11 戏曲',
+    'cctv12': 'CCTV-12 社会与法',
+    'cctv13': 'CCTV-13 新闻',
+    'cctv14': 'CCTV-14 少儿',
+    'cctv15': 'CCTV-15 音乐',
+    'cctv16': 'CCTV-16 奥林匹克',
+    'cctv17': 'CCTV-17 农业农村',
+}
+
+
+CNTV_HDR = {'User-Agent': UA, 'Referer': 'https://tv.cctv.com/'}
+_VOD_HLS_CACHE = {}
+_LM_TOPCC_CACHE = {}
+_LM_LIST_CACHE = {}
+VOD_PAGE = 30
+
+
+def _cntv_text(url, timeout=HTTP_TIMEOUT):
+    st, body, _ = _http('GET', url, CNTV_HDR, None, timeout)
+    if st < 200 or st >= 300 or not body:
+        raise RuntimeError('HTTP %d' % st)
+    return body.decode('utf-8', 'replace')
+
+
+def _lm_topc(slug):
+    """栏目页里藏着栏目号（TOPC…），一个页面就能拿到。"""
+    hit = _LM_TOPCC_CACHE.get(slug)
+    if hit:
+        return hit
+    text = _cntv_text('https://tv.cctv.com/lm/%s/' % slug)
+    ids = re.findall(r'TOPC[0-9A-Za-z]{10,}', text)
+    if not ids:
+        raise RuntimeError('栏目页没找到栏目号')
+    _LM_TOPCC_CACHE[slug] = ids[0]
+    return ids[0]
+
+
+def _lm_videos(slug, page=1, n=VOD_PAGE):
+    key = (slug, int(page), int(n))
+    hit = _LM_LIST_CACHE.get(key)
+    if hit is not None:
+        return hit
+    topc = _lm_topc(slug)
+    url = ('https://api.cntv.cn/NewVideo/getVideoListByColumn?id=%s&n=%d&p=%d'
+           '&sort=desc&mode=0&serviceId=tvcctv' % (topc, int(n), int(page)))
+    data = json.loads(_cntv_text(url))
+    items = (data.get('data') or {}).get('list') or []
+    _LM_LIST_CACHE[key] = items
+    return items
+
+
+def _vod_hls(guid):
+    hit = _VOD_HLS_CACHE.get(guid)
+    if hit:
+        return hit
+    url = 'https://vdn.apps.cntv.cn/api/getHttpVideoInfo.do?pid=' + urllib.parse.quote(guid)
+    data = json.loads(_cntv_text(url))
+    hls = data.get('hls_url')
+    if not hls:
+        man = data.get('manifest') or {}
+        hls = man.get('hls_url') or man.get('hls_enc_url') or man.get('hls_h5e_url')
+    if not hls:
+        raise RuntimeError('没有播放地址: %s' % (data.get('tip_msg') or data.get('status') or '未知'))
+    _VOD_HLS_CACHE[guid] = hls
+    return hls
+
+
+def _lm_lookup(slug):
+    for ch, s, name in LANMU:
+        if s == slug:
+            return ch, name
+    return '', slug
+
+
+def _vod_card(raw, name, ch='', pic='', remark='', content=''):
+    return {'vod_id': raw, 'vod_name': name, 'vod_pic': pic or '',
+            'vod_remarks': remark or '', 'vod_content': content or ''}
+
+
+_BaseSpider = Spider
+
+
+class Spider(_BaseSpider):
+    """在直播蜘蛛上加了「央视节目」分类：栏目 -> 单集 -> 官方 m3u8 直链。"""
+
+    def homeContent(self, filter):
+        data = _BaseSpider.homeContent(self, filter)
+        classes = data.get('class') or []
+        if not any(c.get('type_id') == 'lanmu' for c in classes):
+            classes.insert(1, {'type_id': 'lanmu', 'type_name': '央视节目'})
+        data['class'] = classes
+        return data
+
+    def categoryContent(self, tid, pg, filter, extend):
+        if tid == 'lanmu':
+            return self._lanmu_page(pg)
+        return _BaseSpider.categoryContent(self, tid, pg, filter, extend)
+
+    def detailContent(self, ids):
+        raw = ids[0] if isinstance(ids, (list, tuple)) else ids
+        raw = _one(raw).strip()
+        if raw.startswith('lm:'):
+            return self._lanmu_detail(raw[3:])
+        if raw.startswith('vod:'):
+            return self._single_detail(raw[4:])
+        return _BaseSpider.detailContent(self, ids)
+
+    def playerContent(self, flag, id, vipFlags):
+        raw = _one(id).strip()
+        if raw.startswith('vod:'):
+            guid = raw[4:]
+            try:
+                hls = _vod_hls(guid)
+            except Exception as error:
+                _log('央视网单集取址失败: %s' % error)
+                return {'parse': 0, 'playUrl': '', 'url': '', 'header': {}}
+            return {'parse': 0, 'playUrl': hls, 'url': hls,
+                    'header': {'User-Agent': CNTV_HDR['User-Agent'],
+                               'Referer': 'https://tv.cctv.com/'}}
+        return _BaseSpider.playerContent(self, flag, id, vipFlags)
+
+    def searchContent(self, key, quick, pg="1"):
+        data = _BaseSpider.searchContent(self, key, quick, pg)
+        cards = data.get('list') or []
+        kw = (key or '').strip()
+        if kw:
+            for ch, slug, name in LANMU:
+                if kw in name:
+                    cards.append(self._lanmu_card(ch, slug, name))
+        data['list'] = cards
+        data['total'] = len(cards)
+        data['limit'] = len(cards)
+        return data
+
+    # ---------------- 央视节目 ----------------
+    def _lanmu_card(self, ch, slug, name):
+        return _vod_card('lm:%s' % slug, name, ch=ch,
+                         pic=_logo_url(ch, LANMU_CH.get(ch, ch)),
+                         remark=LANMU_CH.get(ch, ''), content=name)
+
+    def _lanmu_page(self, pg):
+        try:
+            page = max(1, int(pg or 1))
+        except (TypeError, ValueError):
+            page = 1
+        total = len(LANMU)
+        pagecount = max(1, (total + VOD_PAGE - 1) // VOD_PAGE)
+        rows = LANMU[(page - 1) * VOD_PAGE: page * VOD_PAGE]
+        cards = [self._lanmu_card(ch, slug, name) for ch, slug, name in rows]
+        return {'page': page, 'pagecount': pagecount, 'limit': VOD_PAGE,
+                'total': total, 'list': cards}
+
+    def _lanmu_detail(self, slug):
+        ch, name = _lm_lookup(slug)
+        items = _lm_videos(slug, 1, VOD_PAGE)
+        play = []
+        for it in items:
+            guid = (it.get('guid') or '').strip()
+            if not guid:
+                continue
+            title = (it.get('title') or '').strip() or guid
+            play.append('%s$vod:%s' % (title.replace('$', ''), guid))
+        cards = [{'vod_id': 'lm:%s' % slug, 'vod_name': name,
+                  'vod_pic': _logo_url(ch, LANMU_CH.get(ch, ch)),
+                  'vod_actor': LANMU_CH.get(ch, '央视网'), 'vod_director': '央视节目',
+                  'vod_remarks': format_remarks('央视网', '共%d期' % len(play)),
+                  'vod_content': ('%s 的节目单，共 %d 期，点开直接播官方 m3u8。'
+                                  % (name, len(play))).replace('&', '&amp;'),
+                  'vod_play_from': '央视网',
+                  'vod_play_url': '#'.join(play)}]
+        return {'list': cards}
+
+    def _single_detail(self, guid):
+        items = _lm_videos('xwlb', 1, 5)  # 只为兜底取个标题，不参与播放
+        title = ''
+        try:
+            for it in items:
+                if (it.get('guid') or '') == guid:
+                    title = it.get('title') or ''
+        except Exception:
+            pass
+        return {'list': [{'vod_id': 'vod:%s' % guid, 'vod_name': title or guid,
+                          'vod_pic': '', 'vod_remarks': '央视网', 'vod_content': '央视网单集',
+                          'vod_play_from': '央视网',
+                          'vod_play_url': '正片$vod:%s' % guid}]}
+
+
